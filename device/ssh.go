@@ -2,10 +2,13 @@ package device
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -88,8 +91,42 @@ func UsernamePasswordConfig(username, password string) *ssh.ClientConfig {
 // SSHOptions configures an SSH device connection.
 type SSHOptions struct {
 	// MaxResponseBytes limits the raw bytes accepted per response.
-	// Zero uses DefaultMaxResponseBytes.
-	MaxResponseBytes int
+	MaxResponseBytes   int           // Zero uses DefaultMaxResponseBytes.
+	HostKey            ssh.PublicKey // HostKey pins the remote device's SSH host public key.
+	HostKeyFingerprint string        // HostKeyFingerprint pins the remote device's OpenSSH SHA256: fingerprint.
+}
+
+func (o SSHOptions) hostKeyCallback(existing ssh.HostKeyCallback) (ssh.HostKeyCallback, error) {
+	var pin ssh.HostKeyCallback
+	switch {
+	case o.HostKey != nil && o.HostKeyFingerprint != "":
+		return nil, fmt.Errorf("set either HostKey or HostKeyFingerprint")
+	case o.HostKey != nil:
+		pin = ssh.FixedHostKey(o.HostKey)
+	case o.HostKeyFingerprint != "":
+		encoded, ok := strings.CutPrefix(o.HostKeyFingerprint, "SHA256:")
+		digest, err := base64.RawStdEncoding.Strict().DecodeString(encoded)
+		if !ok || err != nil || len(digest) != sha256.Size || base64.RawStdEncoding.EncodeToString(digest) != encoded {
+			return nil, fmt.Errorf("invalid SSH host key fingerprint; expected OpenSSH SHA256 format")
+		}
+		pin = func(host string, _ net.Addr, key ssh.PublicKey) error {
+			if got := ssh.FingerprintSHA256(key); got != o.HostKeyFingerprint {
+				return fmt.Errorf("SSH host key fingerprint mismatch for %s: got %s, want %s", host, got, o.HostKeyFingerprint)
+			}
+			return nil
+		}
+	default:
+		return existing, nil
+	}
+	if existing == nil {
+		return pin, nil
+	}
+	return func(host string, remote net.Addr, key ssh.PublicKey) error {
+		if err := pin(host, remote, key); err != nil {
+			return err
+		}
+		return existing(host, remote, key)
+	}, nil
 }
 
 // NewSSHConnection opens an SSH session with the default response limit.
@@ -103,6 +140,13 @@ func NewSSHConnectionWithOptions(ctx context.Context, host string, port uint16, 
 	if options.MaxResponseBytes < 0 {
 		return nil, nil, fmt.Errorf("maximum response size must be non-negative")
 	}
+
+	clientConfig := *config
+	callback, err := options.hostKeyCallback(clientConfig.HostKeyCallback)
+	if err != nil {
+		return nil, nil, err
+	}
+	clientConfig.HostKeyCallback = callback
 
 	// target formed from proper host + port joining
 	target := net.JoinHostPort(host, strconv.Itoa(int(port)))
@@ -152,7 +196,7 @@ func NewSSHConnectionWithOptions(ctx context.Context, host string, port uint16, 
 		}
 	}()
 
-	sshConn, channels, requests, err := ssh.NewClientConn(transport, target, config)
+	sshConn, channels, requests, err := ssh.NewClientConn(transport, target, &clientConfig)
 	if err != nil {
 		return nil, nil, fmt.Errorf("ssh handshake: %w", err)
 	}
