@@ -85,9 +85,25 @@ func UsernamePasswordConfig(username, password string) *ssh.ClientConfig {
 	}
 }
 
-// NewSSHConnection uses config.Timeout for SSH setup, or DefaultTimeout if zero.
+// SSHOptions configures an SSH device connection.
+type SSHOptions struct {
+	// MaxResponseBytes limits the raw bytes accepted per response.
+	// Zero uses DefaultMaxResponseBytes.
+	MaxResponseBytes int
+}
+
+// NewSSHConnection opens an SSH session with the default response limit.
+func NewSSHConnection(ctx context.Context, host string, port uint16, config *ssh.ClientConfig) (Connection, func(), error) {
+	return NewSSHConnectionWithOptions(ctx, host, port, config, SSHOptions{})
+}
+
+// NewSSHConnectionWithOptions uses config.Timeout for SSH setup, or DefaultTimeout if zero.
 // The caller's context also controls the lifetime of the established session.
-func NewSSHConnection(ctx context.Context, host string, port uint16, config *ssh.ClientConfig) (_ Connection, _ func(), setupErr error) {
+func NewSSHConnectionWithOptions(ctx context.Context, host string, port uint16, config *ssh.ClientConfig, options SSHOptions) (_ Connection, _ func(), setupErr error) {
+	if options.MaxResponseBytes < 0 {
+		return nil, nil, fmt.Errorf("maximum response size must be non-negative")
+	}
+
 	// target formed from proper host + port joining
 	target := net.JoinHostPort(host, strconv.Itoa(int(port)))
 
@@ -104,7 +120,7 @@ func NewSSHConnection(ctx context.Context, host string, port uint16, config *ssh
 		return nil, nil, fmt.Errorf("dial %s: %w", target, err)
 	}
 
-	connection := &conn{transport: transport}
+	connection := &conn{transport: transport, maxResponseBytes: options.MaxResponseBytes}
 
 	// enforce cleanup exactly once
 	doneCh := make(chan struct{})

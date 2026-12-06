@@ -13,7 +13,15 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
+// DefaultMaxResponseBytes is the default per-response limit of 25 MB.
+const DefaultMaxResponseBytes = 25 * 1024 * 1024
+
+// ErrResponseTooLarge indicates that reading a response exceeded its byte limit.
+var ErrResponseTooLarge = errors.New("device response too large")
+
 type conn struct {
+	maxResponseBytes int
+
 	stdin  io.WriteCloser
 	stdout io.Reader
 	ch     chan []byte        // owned by the reader goroutine
@@ -153,6 +161,11 @@ func (c *conn) ReadUntilFunc(ctx context.Context, timeout time.Duration, f Input
 	timeoutCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	maxResponseBytes := c.maxResponseBytes
+	if maxResponseBytes == 0 {
+		maxResponseBytes = DefaultMaxResponseBytes
+	}
+
 	var buf bytes.Buffer
 	for {
 		select {
@@ -165,6 +178,12 @@ func (c *conn) ReadUntilFunc(ctx context.Context, timeout time.Duration, f Input
 				c.mu.RUnlock()
 
 				return buf.Bytes(), fmt.Errorf("connection closed while reading: %w", err)
+			}
+			remaining := maxResponseBytes - buf.Len()
+			if len(chunk) > remaining {
+				buf.Write(chunk[:remaining])
+				_ = c.Stop()
+				return buf.Bytes(), fmt.Errorf("%w: limit is %d bytes", ErrResponseTooLarge, maxResponseBytes)
 			}
 			buf.Write(chunk)
 			if f(utils.NormalizeLineEndings(utils.StripANSI(buf.Bytes()))) {
