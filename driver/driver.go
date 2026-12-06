@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/goodieshq/gnat/device"
@@ -42,10 +43,14 @@ type Profile struct {
 }
 
 // Driver implements device.Device for any switch described by a Profile.
+// Each Driver must have exclusive use of its Connection.
 type Driver struct {
 	device.Settings
 	Profile Profile
+
+	mu      sync.Mutex
 	prompt  []byte
+	retired bool
 }
 
 func (d *Driver) defaultTimeout() time.Duration {
@@ -75,8 +80,18 @@ func matchesPrompt(pattern *regexp.Regexp, output []byte) bool {
 // Initialize must succeed before calling Cmd. Commands must return to the
 // prompt learned during initialization. Pass timeout=0 to use the configured default.
 func (d *Driver) Cmd(ctx context.Context, timeout time.Duration, command string) (*device.Result, error) {
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.cmd(ctx, timeout, command)
+}
+
+// cmd requires exchangeMu to be held.
+func (d *Driver) cmd(ctx context.Context, timeout time.Duration, command string) (*device.Result, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if d.retired {
+		return nil, fmt.Errorf("device session is unusable; reconnect")
 	}
 
 	if len(d.prompt) == 0 {
@@ -91,6 +106,7 @@ func (d *Driver) Cmd(ctx context.Context, timeout time.Duration, command string)
 		echoAndPrompt = []byte(command + string(d.prompt))
 	}
 	if err := d.Connection.Send([]byte(command + "\n")); err != nil {
+		d.retire()
 		return nil, fmt.Errorf("send %q: %w", command, err)
 	}
 	raw, err := d.Connection.ReadUntilFunc(ctx, timeout, func(b []byte) bool {
@@ -99,6 +115,7 @@ func (d *Driver) Cmd(ctx context.Context, timeout time.Duration, command string)
 			(len(echoAndPrompt) > 0 && bytes.Equal(line, echoAndPrompt))
 	})
 	if err != nil {
+		d.retire()
 		return nil, fmt.Errorf("read after %q: %w", command, err)
 	}
 
@@ -130,11 +147,21 @@ func (d *Driver) Cmd(ctx context.Context, timeout time.Duration, command string)
 // Settings.EnablePassword is set, it is sent automatically. If
 // EnablePassword is nil an empty string is sent (covers devices that accept
 // a blank enable password).
-func (d *Driver) Initialize(ctx context.Context) error {
+func (d *Driver) Initialize(ctx context.Context) (err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if d.retired {
+		return fmt.Errorf("device session is unusable; reconnect")
+	}
 	d.prompt = nil
+	defer func() {
+		if err != nil {
+			d.retire()
+		}
+	}()
 	if err := d.Connection.Send([]byte("\n")); err != nil {
 		return fmt.Errorf("initialize wake: %w", err)
 	}
@@ -176,19 +203,32 @@ func (d *Driver) Initialize(ctx context.Context) error {
 		}
 	}
 	d.prompt, _ = promptLine(normalized)
-	if err := d.DisablePaging(ctx); err != nil {
-		d.prompt = nil
-		return err
+	return d.disablePaging(ctx)
+}
+
+// retire requires exchangeMu to be held.
+func (d *Driver) retire() {
+	if d.retired {
+		return
 	}
-	return nil
+	d.retired = true
+	d.prompt = nil
+	_ = d.Connection.Stop()
 }
 
 // DisablePaging runs the paging-disable command if one is configured.
 func (d *Driver) DisablePaging(ctx context.Context) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.disablePaging(ctx)
+}
+
+// disablePaging requires exchangeMu to be held.
+func (d *Driver) disablePaging(ctx context.Context) error {
 	if d.Profile.DisablePaging == "" {
 		return nil
 	}
-	result, err := d.Cmd(ctx, 0, d.Profile.DisablePaging)
+	result, err := d.cmd(ctx, 0, d.Profile.DisablePaging)
 	if err != nil {
 		return fmt.Errorf("disable paging: %w", err)
 	}

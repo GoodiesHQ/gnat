@@ -98,7 +98,7 @@ func NewSSHConnection(ctx context.Context, host string, port uint16, config *ssh
 		return nil, nil, fmt.Errorf("dial %s: %w", target, err)
 	}
 
-	connection := &conn{}
+	connection := &conn{transport: transport}
 
 	// enforce cleanup exactly once
 	doneCh := make(chan struct{})
@@ -107,7 +107,6 @@ func NewSSHConnection(ctx context.Context, host string, port uint16, config *ssh
 	done := func() {
 		once.Do(func() {
 			_ = connection.Stop()
-			_ = transport.Close()
 			close(doneCh)
 		})
 	}

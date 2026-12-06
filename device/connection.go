@@ -19,7 +19,11 @@ type conn struct {
 	ch     chan []byte        // owned by the reader goroutine
 	cancel context.CancelFunc // cancel func  to kill the conn's context
 	err    error              // any early connection error
-	mu     sync.RWMutex       // guards ch and cancel
+	mu     sync.RWMutex       // guards connection state
+
+	transport io.Closer
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // Start launches the background reader goroutine. Safe to call multiple times —
@@ -93,8 +97,7 @@ func (c *conn) Start(ctx context.Context) error {
 	return nil
 }
 
-// Stop signals the reader goroutine to exit. The goroutine may remain alive until
-// the underlying SSH session closes (blocking Read returns).
+// Stop closes the transport and signals the reader goroutine to exit.
 func (c *conn) Stop() error {
 	c.mu.Lock()
 	// If no other error, mark pipe as closed
@@ -106,7 +109,12 @@ func (c *conn) Stop() error {
 	if cancel != nil {
 		cancel()
 	}
-	return nil
+	c.closeOnce.Do(func() {
+		if c.transport != nil {
+			c.closeErr = c.transport.Close()
+		}
+	})
+	return c.closeErr
 }
 
 // Send writes raw bytes to the device.
@@ -118,7 +126,10 @@ func (c *conn) Send(data []byte) error {
 		return err
 	}
 
-	_, err = c.stdin.Write(data)
+	n, err := c.stdin.Write(data)
+	if err == nil && n != len(data) {
+		return io.ErrShortWrite
+	}
 	return err
 }
 
