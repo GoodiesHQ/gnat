@@ -14,7 +14,8 @@ type Device interface {
 	Cmd(ctx context.Context, timeout time.Duration, command string) (*Result, error)
 }
 
-// InputCondition returns true when the accumulated output satisfies a completion criterion.
+// InputCondition reports whether the accumulated output satisfies a completion
+// criterion. The output has ANSI codes stripped and line endings normalized.
 type InputCondition func([]byte) bool
 
 // Connection is the low-level I/O interface for a device session.

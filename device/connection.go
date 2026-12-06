@@ -123,7 +123,7 @@ func (c *conn) Send(data []byte) error {
 }
 
 // ReadUntilFunc reads from the device until the provided InputCondition returns true
-// Returns the sanitized output read up to and including the match that caused f to return true (or an error)
+// It returns the raw bytes read, including the bytes that satisfied f, or the partial bytes read before an error.
 func (c *conn) ReadUntilFunc(ctx context.Context, timeout time.Duration, f InputCondition) ([]byte, error) {
 	// check ctx err first
 	if err := ctx.Err(); err != nil {

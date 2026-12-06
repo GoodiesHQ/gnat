@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"regexp"
@@ -32,6 +33,10 @@ type Profile struct {
 	// Leave empty if the device does not paginate.
 	DisablePaging string
 
+	// EchoBeforePrompt allows the echoed command and prompt to share a line
+	// after terminal cursor sequences have been stripped.
+	EchoBeforePrompt bool
+
 	// Errors contains patterns that indicate a device-side error in command output
 	Errors []*regexp.Regexp
 }
@@ -40,6 +45,7 @@ type Profile struct {
 type Driver struct {
 	device.Settings
 	Profile Profile
+	prompt  []byte
 }
 
 func (d *Driver) defaultTimeout() time.Duration {
@@ -49,55 +55,60 @@ func (d *Driver) defaultTimeout() time.Duration {
 	return device.DefaultTimeout
 }
 
-// allPrompts returns the active set of prompt patterns: always PrivPrompt, plus
-// UserPrompt if the device has one.
-func (d *Driver) allPrompts() []*regexp.Regexp {
-	if d.Profile.UserPrompt != nil {
-		return []*regexp.Regexp{d.Profile.PrivPrompt, d.Profile.UserPrompt}
-	}
-	return []*regexp.Regexp{d.Profile.PrivPrompt}
+// promptLine returns the final line and its start offset in normalized output.
+func promptLine(output []byte) ([]byte, int) {
+	start := bytes.LastIndexByte(output, '\n') + 1
+	return bytes.TrimRight(output[start:], " \t"), start
 }
 
-// readUntilPrompt reads until a privileged or user prompt appears.
-func (d *Driver) readUntilPrompt(ctx context.Context, timeout time.Duration) ([]byte, error) {
-	prompts := d.allPrompts()
-	return d.Connection.ReadUntilFunc(ctx, timeout, func(b []byte) bool {
-		for _, p := range prompts {
-			if p.Match(b) {
-				return true
-			}
-		}
-		return false
-	})
-}
-
-// atUserPrompt returns true if the normalized raw bytes end with the user-exec prompt.
-// Used by Initialize to decide whether enable is needed.
-func (d *Driver) atUserPrompt(raw []byte) bool {
-	if d.Profile.UserPrompt == nil {
+// matchesPrompt is used only while discovering a prompt during initialization.
+func matchesPrompt(pattern *regexp.Regexp, output []byte) bool {
+	if pattern == nil {
 		return false
 	}
-	return d.Profile.UserPrompt.Match(utils.NormalizeLineEndings(utils.StripANSI(raw)))
+	line, _ := promptLine(output)
+	match := pattern.FindIndex(line)
+	return match != nil && match[0] == 0 && match[1] == len(line)
 }
 
 // Cmd sends a command and returns sanitized output with error detection.
-// Pass timeout=0 to use the configured default.
+// Initialize must succeed before calling Cmd. Commands must return to the
+// prompt learned during initialization. Pass timeout=0 to use the configured default.
 func (d *Driver) Cmd(ctx context.Context, timeout time.Duration, command string) (*device.Result, error) {
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 
+	if len(d.prompt) == 0 {
+		return nil, fmt.Errorf("device prompt is unknown; call Initialize before Cmd")
+	}
 	if timeout == 0 {
 		timeout = d.defaultTimeout()
+	}
+
+	var echoAndPrompt []byte
+	if d.Profile.EchoBeforePrompt {
+		echoAndPrompt = []byte(command + string(d.prompt))
 	}
 	if err := d.Connection.Send([]byte(command + "\n")); err != nil {
 		return nil, fmt.Errorf("send %q: %w", command, err)
 	}
-	raw, err := d.readUntilPrompt(ctx, timeout)
+	raw, err := d.Connection.ReadUntilFunc(ctx, timeout, func(b []byte) bool {
+		line, _ := promptLine(b)
+		return bytes.Equal(line, d.prompt) ||
+			(len(echoAndPrompt) > 0 && bytes.Equal(line, echoAndPrompt))
+	})
 	if err != nil {
 		return nil, fmt.Errorf("read after %q: %w", command, err)
 	}
-	output := strings.TrimSpace(strings.TrimPrefix(utils.Sanitize(raw, d.allPrompts()), command))
+
+	normalized := utils.NormalizeLineEndings(utils.StripANSI(raw))
+	_, promptStart := promptLine(normalized)
+	output := strings.TrimSuffix(string(normalized[:promptStart]), "\n")
+	firstLine, rest, _ := strings.Cut(output, "\n")
+	if firstLine == command {
+		output = rest
+	}
 
 	result := &device.Result{Command: command, Output: output}
 	for _, pat := range d.Profile.Errors {
@@ -108,13 +119,6 @@ func (d *Driver) Cmd(ctx context.Context, timeout time.Duration, command string)
 		}
 	}
 	return result, nil
-}
-
-// readUntilPrivPrompt reads until the privileged-mode prompt appears.
-func (d *Driver) readUntilPrivPrompt(ctx context.Context, timeout time.Duration) ([]byte, error) {
-	return d.Connection.ReadUntilFunc(ctx, timeout, func(b []byte) bool {
-		return d.Profile.PrivPrompt.Match(b)
-	})
 }
 
 // Initialize wakes the device, auto-detects whether enable is needed, then
@@ -130,28 +134,31 @@ func (d *Driver) Initialize(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	d.prompt = nil
 	if err := d.Connection.Send([]byte("\n")); err != nil {
 		return fmt.Errorf("initialize wake: %w", err)
 	}
-	raw, err := d.readUntilPrompt(ctx, d.defaultTimeout())
+	raw, err := d.Connection.ReadUntilFunc(ctx, d.defaultTimeout(), func(b []byte) bool {
+		return matchesPrompt(d.Profile.PrivPrompt, b) || matchesPrompt(d.Profile.UserPrompt, b)
+	})
 	if err != nil {
 		return fmt.Errorf("initialize prompt: %w", err)
 	}
-	if d.Profile.EnableCmd != "" && d.atUserPrompt(raw) {
+	normalized := utils.NormalizeLineEndings(utils.StripANSI(raw))
+	if d.Profile.EnableCmd != "" && matchesPrompt(d.Profile.UserPrompt, normalized) {
 		if err := d.Connection.Send([]byte(d.Profile.EnableCmd + "\n")); err != nil {
 			return fmt.Errorf("enable send: %w", err)
 		}
 		// Read until either the priv prompt or a password prompt.
 		raw, err = d.Connection.ReadUntilFunc(ctx, d.defaultTimeout(), func(b []byte) bool {
-			return d.Profile.PrivPrompt.Match(b) ||
-				(d.Profile.PasswordPrompt != nil && d.Profile.PasswordPrompt.Match(b))
+			return matchesPrompt(d.Profile.PrivPrompt, b) || matchesPrompt(d.Profile.PasswordPrompt, b)
 		})
 		if err != nil {
 			return fmt.Errorf("enable: %w", err)
 		}
 		// If we stopped at a password prompt, send the enable password.
-		normalized := utils.NormalizeLineEndings(utils.StripANSI(raw))
-		if d.Profile.PasswordPrompt != nil && d.Profile.PasswordPrompt.Match(normalized) {
+		normalized = utils.NormalizeLineEndings(utils.StripANSI(raw))
+		if matchesPrompt(d.Profile.PasswordPrompt, normalized) {
 			pwd := ""
 			if d.Settings.EnablePassword != nil {
 				pwd = *d.Settings.EnablePassword
@@ -159,12 +166,21 @@ func (d *Driver) Initialize(ctx context.Context) error {
 			if err := d.Connection.Send([]byte(pwd + "\n")); err != nil {
 				return fmt.Errorf("enable password send: %w", err)
 			}
-			if _, err = d.readUntilPrivPrompt(ctx, d.defaultTimeout()); err != nil {
+			raw, err = d.Connection.ReadUntilFunc(ctx, d.defaultTimeout(), func(b []byte) bool {
+				return matchesPrompt(d.Profile.PrivPrompt, b)
+			})
+			if err != nil {
 				return fmt.Errorf("enable after password: %w", err)
 			}
+			normalized = utils.NormalizeLineEndings(utils.StripANSI(raw))
 		}
 	}
-	return d.DisablePaging(ctx)
+	d.prompt, _ = promptLine(normalized)
+	if err := d.DisablePaging(ctx); err != nil {
+		d.prompt = nil
+		return err
+	}
+	return nil
 }
 
 // DisablePaging runs the paging-disable command if one is configured.

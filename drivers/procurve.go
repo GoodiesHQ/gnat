@@ -183,7 +183,8 @@ var procurveProfile = driver.Profile{
 		regexp.MustCompile(`(?i)ambiguous command`),
 		regexp.MustCompile(`(?i)error:`),
 	},
-	DisablePaging: "no page",
+	DisablePaging:    "no page",
+	EchoBeforePrompt: true,
 }
 
 func init() {
