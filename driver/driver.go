@@ -85,7 +85,7 @@ func (d *Driver) Cmd(ctx context.Context, timeout time.Duration, command string)
 	return d.cmd(ctx, timeout, command)
 }
 
-// cmd requires exchangeMu to be held.
+// cmd requires mu to be held.
 func (d *Driver) cmd(ctx context.Context, timeout time.Duration, command string) (*device.Result, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -100,12 +100,14 @@ func (d *Driver) cmd(ctx context.Context, timeout time.Duration, command string)
 	if timeout == 0 {
 		timeout = d.defaultTimeout()
 	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
 	var echoAndPrompt []byte
 	if d.Profile.EchoBeforePrompt {
 		echoAndPrompt = []byte(command + string(d.prompt))
 	}
-	if err := d.Connection.Send([]byte(command + "\n")); err != nil {
+	if err := d.send(ctx, []byte(command+"\n")); err != nil {
 		d.retire()
 		return nil, fmt.Errorf("send %q: %w", command, err)
 	}
@@ -114,6 +116,9 @@ func (d *Driver) cmd(ctx context.Context, timeout time.Duration, command string)
 		return bytes.Equal(line, d.prompt) ||
 			(len(echoAndPrompt) > 0 && bytes.Equal(line, echoAndPrompt))
 	})
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
 	if err != nil {
 		d.retire()
 		return nil, fmt.Errorf("read after %q: %w", command, err)
@@ -156,13 +161,16 @@ func (d *Driver) Initialize(ctx context.Context) (err error) {
 	if d.retired {
 		return fmt.Errorf("device session is unusable; reconnect")
 	}
+	ctx, cancel := context.WithTimeout(ctx, d.defaultTimeout())
+	defer cancel()
+
 	d.prompt = nil
 	defer func() {
 		if err != nil {
 			d.retire()
 		}
 	}()
-	if err := d.Connection.Send([]byte("\n")); err != nil {
+	if err := d.send(ctx, []byte("\n")); err != nil {
 		return fmt.Errorf("initialize wake: %w", err)
 	}
 	raw, err := d.Connection.ReadUntilFunc(ctx, d.defaultTimeout(), func(b []byte) bool {
@@ -173,7 +181,7 @@ func (d *Driver) Initialize(ctx context.Context) (err error) {
 	}
 	normalized := utils.NormalizeLineEndings(utils.StripANSI(raw))
 	if d.Profile.EnableCmd != "" && matchesPrompt(d.Profile.UserPrompt, normalized) {
-		if err := d.Connection.Send([]byte(d.Profile.EnableCmd + "\n")); err != nil {
+		if err := d.send(ctx, []byte(d.Profile.EnableCmd+"\n")); err != nil {
 			return fmt.Errorf("enable send: %w", err)
 		}
 		// Read until either the priv prompt or a password prompt.
@@ -190,7 +198,7 @@ func (d *Driver) Initialize(ctx context.Context) (err error) {
 			if d.Settings.EnablePassword != nil {
 				pwd = *d.Settings.EnablePassword
 			}
-			if err := d.Connection.Send([]byte(pwd + "\n")); err != nil {
+			if err := d.send(ctx, []byte(pwd+"\n")); err != nil {
 				return fmt.Errorf("enable password send: %w", err)
 			}
 			raw, err = d.Connection.ReadUntilFunc(ctx, d.defaultTimeout(), func(b []byte) bool {
@@ -206,7 +214,27 @@ func (d *Driver) Initialize(ctx context.Context) (err error) {
 	return d.disablePaging(ctx)
 }
 
-// retire requires exchangeMu to be held.
+// send requires mu to be held. Closing the session interrupts a blocked write.
+func (d *Driver) send(ctx context.Context, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	stopped := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		d.retire()
+		close(stopped)
+	})
+	err := d.Connection.Send(data)
+	if !stop() {
+		<-stopped
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
+// retire requires mu to be held.
 func (d *Driver) retire() {
 	if d.retired {
 		return
@@ -223,7 +251,7 @@ func (d *Driver) DisablePaging(ctx context.Context) error {
 	return d.disablePaging(ctx)
 }
 
-// disablePaging requires exchangeMu to be held.
+// disablePaging requires mu to be held.
 func (d *Driver) disablePaging(ctx context.Context) error {
 	if d.Profile.DisablePaging == "" {
 		return nil

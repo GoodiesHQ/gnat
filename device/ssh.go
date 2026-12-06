@@ -85,15 +85,21 @@ func UsernamePasswordConfig(username, password string) *ssh.ClientConfig {
 	}
 }
 
-// NewSSHConnection dials an SSH session and returns a DeviceConnection plus a done()
-// function that closes the session and client when called.
-func NewSSHConnection(ctx context.Context, host string, port uint16, config *ssh.ClientConfig) (Connection, func(), error) {
+// NewSSHConnection uses config.Timeout for SSH setup, or DefaultTimeout if zero.
+// The caller's context also controls the lifetime of the established session.
+func NewSSHConnection(ctx context.Context, host string, port uint16, config *ssh.ClientConfig) (_ Connection, _ func(), setupErr error) {
 	// target formed from proper host + port joining
 	target := net.JoinHostPort(host, strconv.Itoa(int(port)))
 
-	// create an SSH session manually
-	dialer := net.Dialer{Timeout: config.Timeout}
-	transport, err := dialer.DialContext(ctx, "tcp", target)
+	timeout := config.Timeout
+	if timeout == 0 {
+		timeout = DefaultTimeout
+	}
+	setupCtx, cancelSetup := context.WithTimeout(ctx, timeout)
+	defer cancelSetup()
+
+	var dialer net.Dialer
+	transport, err := dialer.DialContext(setupCtx, "tcp", target)
 	if err != nil {
 		return nil, nil, fmt.Errorf("dial %s: %w", target, err)
 	}
@@ -111,6 +117,17 @@ func NewSSHConnection(ctx context.Context, host string, port uint16, config *ssh
 		})
 	}
 
+	stopSetup := context.AfterFunc(setupCtx, done)
+	defer func() {
+		stopSetup()
+		if setupErr != nil {
+			done()
+			if err := setupCtx.Err(); err != nil {
+				setupErr = fmt.Errorf("ssh setup for %s: %w", target, err)
+			}
+		}
+	}()
+
 	go func() {
 		select {
 		case <-ctx.Done():
@@ -121,10 +138,6 @@ func NewSSHConnection(ctx context.Context, host string, port uint16, config *ssh
 
 	sshConn, channels, requests, err := ssh.NewClientConn(transport, target, config)
 	if err != nil {
-		done()
-		if ctx.Err() != nil {
-			return nil, nil, fmt.Errorf("ssh handshake ctx: %w", ctx.Err())
-		}
 		return nil, nil, fmt.Errorf("ssh handshake: %w", err)
 	}
 
@@ -143,12 +156,8 @@ func NewSSHConnection(ctx context.Context, host string, port uint16, config *ssh
 	}
 	closeWhenDone(client)
 
-	if err := ctx.Err(); err != nil {
-		return nil, nil, fmt.Errorf("failed before ssh session: %w", err)
-	}
 	session, err := client.NewSession()
 	if err != nil {
-		done()
 		return nil, nil, fmt.Errorf("new session: %w", err)
 	}
 	closeWhenDone(session)
@@ -159,30 +168,20 @@ func NewSSHConnection(ctx context.Context, host string, port uint16, config *ssh
 		ssh.TTY_OP_OSPEED: 14400,
 	}
 	if err := session.RequestPty("xterm", 100, 250, modes); err != nil {
-		done()
-		if err := ctx.Err(); err != nil {
-			return nil, nil, fmt.Errorf("request pty ctx: %w", err)
-		}
 		return nil, nil, fmt.Errorf("request pty: %w", err)
 	}
 
 	pipeStdin, err := session.StdinPipe()
 	if err != nil {
-		done()
 		return nil, nil, fmt.Errorf("stdin pipe: %w", err)
 	}
 
 	pipeStdout, err := session.StdoutPipe()
 	if err != nil {
-		done()
 		return nil, nil, fmt.Errorf("stdout pipe: %w", err)
 	}
 
 	if err := session.Shell(); err != nil {
-		done()
-		if err := ctx.Err(); err != nil {
-			return nil, nil, fmt.Errorf("start shell ctx: %w", err)
-		}
 		return nil, nil, fmt.Errorf("start shell: %w", err)
 	}
 
@@ -195,13 +194,13 @@ func NewSSHConnection(ctx context.Context, host string, port uint16, config *ssh
 	err = connection.err
 	connection.mu.RUnlock()
 
-	if err := ctx.Err(); err != nil {
-		done()
-		return nil, nil, fmt.Errorf("ssh setup canceled: %w", err)
+	// Disarm setup cancellation before returning the live session.
+	stopSetup()
+	if err := setupCtx.Err(); err != nil {
+		return nil, nil, err
 	}
 
 	if err != nil {
-		done()
 		return nil, nil, fmt.Errorf("ssh connection failed during setup: %w", err)
 	}
 
